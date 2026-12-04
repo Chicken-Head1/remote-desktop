@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: p2pdesk-relay
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 100 --timeout 0 app:app
+    healthCheckPath: /healthz
+    envVars:
+      - key: P2PDESK_ADMIN_TOKEN
+        generateValue: true
+      - key: P2PDESK_DATABASE_PATH
+        value: instance/p2pdesk.sqlite3
+      - key: P2PDESK_PAIRING_TTL_SECONDS
+        value: "300"
+      - key: P2PDESK_REQUEST_TTL_SECONDS
+        value: "60"
+      - key: P2PDESK_MAX_MESSAGE_BYTES
+        value: "1048576"

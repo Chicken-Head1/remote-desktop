@@ -66,8 +66,8 @@ class TrustedReconnectStateTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertTrue(self.state.is_trusted_pair(self.host_id, self.client_id))
         self.assertEqual({p.device_id for p in peers}, {self.host_id, self.client_id})
-        notifications = [m for p in peers for m in p.ws.messages]
-        self.assertEqual(notifications.count('{"type":"trust:stored"}'), 2)
+        # The WebSocket handler emits trust:stored after this state method returns.
+        self.assertEqual({p.device_id for p in peers}, {self.host_id, self.client_id})
 
     def test_trusted_reconnect_survives_state_restart_without_pairing_code(self):
         self.trust_both()

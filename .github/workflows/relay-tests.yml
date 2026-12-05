@@ -14,12 +14,15 @@ jobs:
         with:
           python-version: "3.12"
       - name: Download relay source and tests
+        env:
+          SOURCE_SHA: ${{ github.sha }}
         run: |
           python - <<'PY'
+          import os
           from pathlib import Path
           from urllib.request import urlopen
 
-          base = "https://raw.githubusercontent.com/Chicken-Head1/remote-desktop/main/"
+          base = "https://raw.githubusercontent.com/Chicken-Head1/remote-desktop/" + os.environ["SOURCE_SHA"] + "/"
           files = ["app.py", "requirements.txt", "tests/test_trusted_reconnect.py"]
           for name in files:
               target = Path(name)

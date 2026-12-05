@@ -27,7 +27,7 @@ from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 PROTOCOL_VERSION = 1
 PAIRING_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # excludes easily confused chars
 
@@ -90,6 +90,7 @@ class Session:
     host_id: str
     client_id: str
     created_at: float
+    trusted: bool = False
 
 
 class RelayState:
@@ -107,6 +108,7 @@ class RelayState:
         self.requests: dict[str, PairRequest] = {}
         self.sessions: dict[str, Session] = {}
         self.device_sessions: dict[str, str] = {}
+        self.trust_confirmations: dict[str, set[str]] = {}
         self.bad_code_attempts: dict[str, deque[float]] = defaultdict(deque)
         self._init_db()
 
@@ -143,6 +145,14 @@ class RelayState:
                 )
             """)
             db.execute("CREATE INDEX IF NOT EXISTS idx_devices_active ON devices(device_id, revoked_at)")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS trusted_pairs (
+                    host_device_id TEXT NOT NULL,
+                    client_device_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (host_device_id, client_device_id)
+                )
+            """)
 
     def create_device(self, label: str, role: str) -> tuple[str, str, str]:
         device_id = str(uuid.uuid4())
@@ -168,6 +178,8 @@ class RelayState:
                 "UPDATE devices SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL",
                 (utc_now_iso(), device_id),
             )
+            if cursor.rowcount:
+                db.execute("DELETE FROM trusted_pairs WHERE host_device_id = ? OR client_device_id = ?", (device_id, device_id))
         with self.lock:
             connection = self.connections.get(device_id)
         if connection:
@@ -200,6 +212,69 @@ class RelayState:
         if row is None or not secrets.compare_digest(row["token_hash"], token_digest(token)):
             return None
         return {"device_id": row["device_id"], "label": row["label"], "role": row["role"]}
+
+    def is_trusted_pair(self, host_device_id: str, client_device_id: str) -> bool:
+        with self._database() as db:
+            row = db.execute(
+                "SELECT 1 FROM trusted_pairs WHERE host_device_id = ? AND client_device_id = ?",
+                (host_device_id, client_device_id),
+            ).fetchone()
+        return row is not None
+
+    def confirm_trust(self, connection: PeerConnection) -> tuple[bool, list[PeerConnection], str | None]:
+        with self.lock:
+            session_id = self.device_sessions.get(connection.device_id)
+            session = self.sessions.get(session_id) if session_id else None
+            if session is None:
+                return False, [], "no_active_session"
+            if connection.device_id not in {session.host_id, session.client_id}:
+                return False, [], "not_session_peer"
+            confirmed = self.trust_confirmations.setdefault(session.session_id, set())
+            confirmed.add(connection.device_id)
+            if not {session.host_id, session.client_id}.issubset(confirmed):
+                return False, [], None
+            try:
+                with self._database() as db:
+                    db.execute(
+                        "INSERT OR IGNORE INTO trusted_pairs (host_device_id, client_device_id, created_at) VALUES (?, ?, ?)",
+                        (session.host_id, session.client_id, utc_now_iso()),
+                    )
+            except sqlite3.Error:
+                self.trust_confirmations.pop(session.session_id, None)
+                return False, [], "trust_storage_failed"
+            peers = [self.connections[d] for d in (session.host_id, session.client_id) if d in self.connections]
+            self.trust_confirmations.pop(session.session_id, None)
+            return True, peers, None
+
+    def request_trusted_session(self, client: PeerConnection, host_device_id: str) -> tuple[Session | None, PeerConnection | None, str | None]:
+        if not isinstance(host_device_id, str) or not host_device_id or len(host_device_id) > 80:
+            return None, None, "invalid_peer_device_id"
+        if client.role not in {"client", "both"}:
+            return None, None, "role_not_permitted"
+        with self._database() as db:
+            row = db.execute(
+                """SELECT 1 FROM trusted_pairs p
+                   JOIN devices h ON h.device_id = p.host_device_id
+                   JOIN devices c ON c.device_id = p.client_device_id
+                   WHERE p.host_device_id = ? AND p.client_device_id = ?
+                     AND h.revoked_at IS NULL AND c.revoked_at IS NULL""",
+                (host_device_id, client.device_id),
+            ).fetchone()
+        if row is None:
+            return None, None, "device_pair_not_trusted"
+        with self.lock:
+            host = self.connections.get(host_device_id)
+            if host is None:
+                return None, None, "host_offline"
+            if host.role not in {"host", "both"}:
+                return None, None, "peer_role_not_permitted"
+            if client.device_id in self.device_sessions or host.device_id in self.device_sessions:
+                return None, None, "device_busy"
+            session = Session(str(uuid.uuid4()), host.device_id, client.device_id, time.time(), trusted=True)
+            self.sessions[session.session_id] = session
+            self.device_sessions[host.device_id] = session.session_id
+            self.device_sessions[client.device_id] = session.session_id
+            return session, host, None
 
     def add_connection(self, connection: PeerConnection) -> bool:
         with self.lock:
@@ -320,6 +395,7 @@ class RelayState:
             self.device_sessions.pop(session.host_id, None)
             self.device_sessions.pop(session.client_id, None)
             peers = [self.connections[d] for d in (session.host_id, session.client_id) if d in self.connections]
+            self.trust_confirmations.pop(session.session_id, None)
         for peer in peers:
             peer.send_json("session:closed", session_id=session_id, reason=reason)
         return peers
@@ -422,7 +498,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             "version": VERSION,
             "protocol_version": PROTOCOL_VERSION,
             "websocket_path": "/v1/ws",
-            "capabilities": ["device_credentials", "host_approved_pairing", "opaque_binary_relay"],
+            "capabilities": ["device_credentials", "host_approved_pairing", "trusted_reconnect", "opaque_binary_relay"],
             "end_to_end_encryption": "client responsibility; not implemented by the relay",
         })
 
@@ -595,9 +671,40 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                         connection.send_json("error", code=error)
                     elif session and client:
                         connection.send_json("session:established", session_id=session.session_id,
-                                             peer_role="client", protocol_version=PROTOCOL_VERSION)
+                                             peer_role="client", peer_device_id=client.device_id,
+                                             peer_label=client.label, trusted=False,
+                                             protocol_version=PROTOCOL_VERSION)
                         client.send_json("session:established", session_id=session.session_id,
-                                         peer_role="host", protocol_version=PROTOCOL_VERSION)
+                                         peer_role="host", peer_device_id=connection.device_id,
+                                         peer_label=connection.label, trusted=False,
+                                         protocol_version=PROTOCOL_VERSION)
+                elif command_type == "session:request_trusted":
+                    if connection.role not in {"client", "both"}:
+                        connection.send_json("error", code="role_not_permitted")
+                        continue
+                    host_device_id = command.get("peer_device_id")
+                    if not isinstance(host_device_id, str):
+                        connection.send_json("error", code="invalid_peer_device_id")
+                        continue
+                    session, host, error = state.request_trusted_session(connection, host_device_id)
+                    if error:
+                        connection.send_json("error", code=error)
+                    elif session and host:
+                        host.send_json("session:established", session_id=session.session_id,
+                                       peer_role="client", peer_device_id=connection.device_id,
+                                       peer_label=connection.label, trusted=True,
+                                       protocol_version=PROTOCOL_VERSION)
+                        connection.send_json("session:established", session_id=session.session_id,
+                                             peer_role="host", peer_device_id=host.device_id,
+                                             peer_label=host.label, trusted=True,
+                                             protocol_version=PROTOCOL_VERSION)
+                elif command_type == "trust:confirm":
+                    stored, peers, error = state.confirm_trust(connection)
+                    if error:
+                        connection.send_json("error", code=error)
+                    elif stored:
+                        for trusted_peer in peers:
+                            trusted_peer.send_json("trust:stored")
                 elif command_type == "session:deny":
                     if connection.role not in {"host", "both"}:
                         connection.send_json("error", code="role_not_permitted")

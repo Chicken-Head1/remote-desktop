@@ -2,7 +2,7 @@
 
 A standalone Python/Flask service for P2PDesk device enrollment, host-approved session signalling, and WebSocket forwarding of opaque binary payloads.
 
-**Status: early prototype (v0.1.0).** This is a server foundation for client integration and controlled testing, not a finished remote-desktop product or a production-hardened public relay.
+**Status: early prototype (relay v0.2.0; protocol v1 with optional trusted-reconnect capability).** This is a server foundation for client integration and controlled testing, not a finished remote-desktop product or a production-hardened public relay.
 
 ## What it does
 
@@ -14,6 +14,7 @@ A standalone Python/Flask service for P2PDesk device enrollment, host-approved s
 - Client submits the code and asks to connect.
 - Host explicitly approves or denies the request.
 - Once approved, the server forwards binary WebSocket messages between the two devices without parsing or decrypting them.
+- After both endpoints verify and confirm the other's persistent identity key, the relay stores the host/client device pair and supports later pairing-code-free reconnects.
 
 The host and client both make outbound WebSocket connections to the Render service. This means the relay path does not require an inbound firewall rule on either device. It is a logical host/client session through the relay, not a direct TCP connection to the client's private IP address.
 
@@ -201,6 +202,14 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
+## Trusted reconnect (relay v0.2.0)
+
+The relay keeps WebSocket protocol version 1 and advertises the optional `trusted_reconnect` capability in `GET /v1/info`. After a first-time session that the host approved, both endpoints must independently verify and save the peer's persistent public identity key locally. Each then sends `{"type":"trust:confirm"}`. The relay stores a trusted-pair row in SQLite only after both confirm the same live session.
+
+For later sessions, a client sends `{"type":"session:request_trusted","peer_device_id":"HOST_DEVICE_ID"}`. The relay verifies the stored relationship, registered and non-revoked devices, online state, roles and busy state. It then establishes a session without another pairing code or host approval. The endpoints still verify signed identity handshakes against locally pinned keys before enabling media or input. Missing or changed pins fail closed.
+
+Revoking either device also deletes trusted-pair records involving it. The trusted-pair table is created automatically at startup. Keep the SQLite file on durable storage if relationships must survive Render restarts and deploys.
+
 ## Current prototype limitations
 
 - One running process and one Render instance only; no Redis/Postgres pub-sub or cross-instance session routing.
@@ -210,3 +219,8 @@ pytest -q
 - No direct UDP/STUN/TURN/NAT traversal implementation yet. This WebSocket relay works by both peers connecting outbound to the Render service.
 - No end-to-end encryption implementation in this repository. The desktop clients must implement authenticated key exchange and AEAD before this can truthfully be described as end-to-end encrypted.
 - WebSocket connections end when the service restarts or deploys; clients must reconnect and re-establish sessions.
+
+
+## Compatibility notes
+
+Relay release 0.2.0 is backward compatible with pairing-code clients. Trusted reconnect is an optional capability used by the matching P2PDesk 0.3.2 host and client. Keep the single Gunicorn worker and one Render instance unless session routing is moved to shared infrastructure.

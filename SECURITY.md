@@ -1,33 +1,31 @@
 # Security notes
 
-This repository is an early-stage relay prototype. It is not yet suitable for handling sensitive desktop sessions.
+This relay remains an early prototype and has not undergone an independent security audit.
 
-## What the server protects
+## What the relay protects
 
 - Admin operations require a high-entropy bearer token configured in the Render environment.
-- Devices receive random, high-entropy credentials; only SHA-256 digests are stored.
-- Device credentials can be rotated or revoked.
-- Pairing codes expire and invalid guesses are rate-limited per client device.
-- The host must approve each pairing request.
-- The server forwards session payloads only as opaque binary WebSocket messages.
-- Public internet connections should use `wss://` / HTTPS.
+- Devices receive random credentials; only SHA-256 digests are stored.
+- Device credentials can be rotated or revoked. Revoking a device also deletes its trusted-pair records.
+- Pairing codes expire and invalid guesses are rate-limited per client.
+- The host must approve first-time pairing.
+- Mutual trust is saved only after both endpoints confirm the same live session.
+- Trusted reconnect checks the stored pair, active device records, roles, online state and one-session-per-device constraint.
+- Session payloads are forwarded as opaque binary messages.
 
-## What the server does not protect yet
+## What the relay does not protect
 
-- It does not implement host/client end-to-end key exchange.
-- It does not encrypt application payloads itself or verify client-side authentication tags.
-- It does not provide a full account recovery, administrator audit, or multi-tenant authorization system.
-- It does not provide shared session state across multiple processes or instances.
-- It does not offer mature abuse detection, distributed rate limiting, or bandwidth quotas.
+- The relay does not generate, verify or store endpoint cryptographic identities or peer public-key pins. Clients must verify signed identity handshakes against local pins.
+- A trusted-pair row authorizes routing only; it is not cryptographic proof of peer identity.
+- The relay does not encrypt application payloads or verify endpoint AEAD tags.
+- There is no shared live session state across multiple processes or service instances.
 
-## Before public production use
+## Required controls
 
-1. Implement peer-authenticated ephemeral key exchange in both desktop clients using a reviewed protocol/library.
-2. Encrypt every desktop frame, audio packet, input event, clipboard item, and control payload with an AEAD; add nonce management, replay protection, rekeying, and protocol version negotiation.
-3. Make the host verify the client's identity/key independently of the relay. The pairing code alone is not a cryptographic identity proof.
-4. Store device records in durable managed storage or a persistent disk, and back them up.
-5. Add distributed rate limits and resource/bandwidth quotas.
-6. Add audit events for enrollment, token rotation/revocation, pairing approvals, and abnormal traffic without logging secrets or desktop payloads.
-7. Perform dependency, protocol, and penetration reviews before trusting the service with sensitive sessions.
-
-Do not commit `.env`, admin tokens, device tokens, API keys, private keys, or database files.
+1. Clients must store persistent private identity keys locally and peer public-key pins locally with restrictive permissions.
+2. Clients must sign a fresh ephemeral key exchange and bind the signature to endpoint role and current relay session ID.
+3. A missing or changed local pin on a relay-trusted connection must fail closed. Never silently overwrite pins.
+4. Encrypt desktop frames, input events, clipboard data and control payloads with AEAD, replay protection and rekeying.
+5. Keep the relay SQLite database on durable storage if device registrations and trusted pairs must survive restarts.
+6. Keep one Gunicorn worker and one service instance unless live-session routing is moved to shared infrastructure.
+7. Never commit admin tokens, device tokens, private identity keys or database files.

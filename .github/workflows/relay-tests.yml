@@ -1,0 +1,32 @@
+name: Relay tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  relay-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download relay source and tests
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from urllib.request import urlopen
+
+          base = "https://raw.githubusercontent.com/Chicken-Head1/remote-desktop/main/"
+          files = ["app.py", "requirements.txt", "tests/test_trusted_reconnect.py"]
+          for name in files:
+              target = Path(name)
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_bytes(urlopen(base + name, timeout=30).read())
+          PY
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run trusted reconnect tests
+        run: python -m unittest discover -s tests -p "test_trusted_reconnect.py" -v
